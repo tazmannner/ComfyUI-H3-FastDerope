@@ -12,12 +12,41 @@ Non-video query rows (audio, text) keep full attention. Cost becomes ~linear in 
 exact (no score estimation), unlike block-sparse selection, which can drop the neighbours that carry the motion.
 """
 import logging
+import types
 
 import torch
 
 import comfy.patcher_extension
 
 log = logging.getLogger("FastDerope")
+
+_MLP_TRIGGER_TOKENS = 65536
+_MLP_CHUNK_TOKENS = 49152
+
+
+def _make_chunked_mlp(mlp_mod, max_tokens=_MLP_CHUNK_TOKENS, trigger_tokens=_MLP_TRIGGER_TOKENS):
+    """Wrap MiniMax H3's SwiGLU MLP forward to chunk along the packed token dim when long.
+
+    Rows are independent and INT8 activation quantization is per-row, so output is bit-identical
+    while cutting peak SwiGLU VRAM by 4-8x on long 1 MP de-rope passes (0% overhead on <=65k tokens).
+    """
+    orig_fn = mlp_mod.__class__.forward
+    logged = [False]
+
+    def chunked_forward(self_mod, x):
+        if x.ndim >= 2 and x.shape[0] > trigger_tokens:
+            if not logged[0]:
+                logged[0] = True
+                n_chunks = (x.shape[0] + max_tokens - 1) // max_tokens
+                log.info(f"WindowAttention low_vram_mlp: chunking {x.shape[0]} tokens into {n_chunks}x<={max_tokens}")
+            out = torch.empty_like(x)
+            for s in range(0, x.shape[0], max_tokens):
+                e = min(x.shape[0], s + max_tokens)
+                out[s:e] = orig_fn(self_mod, x[s:e])
+            return out
+        return orig_fn(self_mod, x)
+
+    return types.MethodType(chunked_forward, mlp_mod)
 
 
 class _WindowPatch:
@@ -119,6 +148,9 @@ class FastDeropeWindowAttention:
                                    "tooltip": "clips with fewer latent frames run dense (short clips gain nothing)"}),
             "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
             "end_percent": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+        }, "optional": {
+            "low_vram_mlp": ("BOOLEAN", {"default": True,
+                                         "tooltip": "auto-chunk H3's SwiGLU MLP on long passes (>65k tokens) so 15 s 1 MP de-rope fits in 32 GB VRAM (bit-identical output; zero overhead on short clips)"}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -128,7 +160,7 @@ class FastDeropeWindowAttention:
                    "anchor frames and all text/audio/conditioning rows. Made for the long de-rope pass 2, whose "
                    "layout comes from the init; cost grows linearly instead of quadratically with clip length.")
 
-    def patch(self, model, window, chunk, anchor_stride, min_frames, start_percent, end_percent):
+    def patch(self, model, window, chunk, anchor_stride, min_frames, start_percent, end_percent, low_vram_mlp=True):
         ms = model.get_model_object("model_sampling")
         p = _WindowPatch(window, chunk, anchor_stride, min_frames,
                          float(ms.percent_to_sigma(start_percent)), float(ms.percent_to_sigma(end_percent)))
@@ -136,4 +168,13 @@ class FastDeropeWindowAttention:
         _install(p, m.model_options["transformer_options"])
         m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE, "fast_derope_window_attention",
                                 lambda mp, timestep, model_options: _install(p, model_options["transformer_options"]))
+        if low_vram_mlp:
+            dm = m.get_model_object("diffusion_model")
+            blocks = getattr(dm, "blocks", None)
+            if blocks and hasattr(blocks[0], "mlp"):
+                for idx, block in enumerate(blocks):
+                    m.add_object_patch(
+                        f"diffusion_model.blocks.{idx}.mlp.forward",
+                        _make_chunked_mlp(block.mlp),
+                    )
         return (m,)
